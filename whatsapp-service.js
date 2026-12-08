@@ -5,6 +5,7 @@ const {
   makeCacheableSignalKeyStore,
   fetchLatestWaWebVersion,
   fetchLatestBaileysVersion,
+  Browsers,
 } = require("@whiskeysockets/baileys");
 const http = require("http");
 const QRCode = require("qrcode");
@@ -13,7 +14,7 @@ const fs = require("fs");
 
 /**
  * Baileys Multi-Tenant WhatsApp Service
- * 
+ *
  * Cada tenant possui sua própria pasta de credenciais em:
  *   /app/auth_info_baileys/<tenantId>/
  * E sua própria conexão de socket WhatsApp isolada e independente.
@@ -24,7 +25,8 @@ const BASE_AUTH_DIR = path.join(__dirname, "auth_info_baileys");
 // Cache da versão do WhatsApp Web para evitar erro 405 (versão defasada no pacote Baileys)
 let cachedWaVersion = null;
 let cachedWaVersionAt = 0;
-const WA_VERSION_TTL_MS = 6 * 60 * 60 * 1000; // 6 horas
+const WA_VERSION_TTL_MS = 60 * 60 * 1000; // 1 hora
+const ACTIVE_POLL_WINDOW_MS = 90 * 1000; // 90s de atividade recente na tela de QR
 
 async function getLatestWaVersion(forceRefresh = false) {
   const now = Date.now();
@@ -56,7 +58,7 @@ async function getLatestWaVersion(forceRefresh = false) {
   return cachedWaVersion;
 }
 
-// Map<tenantId, { tenantId, sock, connectionStatus, lastQr, isResetting, isConnecting, reconnectTimer, reconnectDelay, userInfo }>
+// Map<tenantId, SessionState>
 const sessions = new Map();
 
 function sanitizeTenantId(id) {
@@ -68,6 +70,47 @@ function sanitizeTenantId(id) {
 function getTenantAuthDir(tenantId) {
   const tid = sanitizeTenantId(tenantId);
   return path.join(BASE_AUTH_DIR, tid);
+}
+
+function hasPairedCreds(tenantId) {
+  const credsPath = path.join(getTenantAuthDir(tenantId), "creds.json");
+  if (!fs.existsSync(credsPath)) return false;
+  try {
+    const raw = fs.readFileSync(credsPath, "utf8");
+    const creds = JSON.parse(raw);
+    return Boolean(creds?.me?.id || creds?.registered);
+  } catch (_) {
+    return false;
+  }
+}
+
+function createEmptySession(tid) {
+  return {
+    tenantId: tid,
+    sock: null,
+    connectionStatus: "disconnected",
+    lastQr: null,
+    qrUpdatedAt: null,
+    isResetting: false,
+    isConnecting: false,
+    isRegistered: hasPairedCreds(tid),
+    reconnectTimer: null,
+    reconnectDelay: 3000,
+    lastStatusPollAt: 0,
+    lastConnectAttemptAt: 0,
+    saveQueue: Promise.resolve(),
+    userInfo: null,
+  };
+}
+
+function getOrCreateSession(tenantId) {
+  const tid = sanitizeTenantId(tenantId);
+  let session = sessions.get(tid);
+  if (!session) {
+    session = createEmptySession(tid);
+    sessions.set(tid, session);
+  }
+  return session;
 }
 
 function clearReconnectTimer(session) {
@@ -83,11 +126,12 @@ function destroyTenantSocket(tenantId) {
   if (session) {
     clearReconnectTimer(session);
     if (session.sock) {
-      try {
-        session.sock.ev.removeAllListeners();
-        session.sock.end();
-      } catch (_) {}
+      const oldSock = session.sock;
       session.sock = null;
+      try {
+        oldSock.ev.removeAllListeners();
+        oldSock.end(undefined);
+      } catch (_) {}
     }
   }
 }
@@ -132,23 +176,10 @@ function migrateLegacyAuthIfNeeded() {
   }
 }
 
-async function connectTenant(tenantId) {
+async function connectTenant(tenantId, options = {}) {
+  const { preserveAuth = false } = options;
   const tid = sanitizeTenantId(tenantId);
-  let session = sessions.get(tid);
-  if (!session) {
-    session = {
-      tenantId: tid,
-      sock: null,
-      connectionStatus: "disconnected",
-      lastQr: null,
-      isResetting: false,
-      isConnecting: false,
-      reconnectTimer: null,
-      reconnectDelay: 3000,
-      userInfo: null,
-    };
-    sessions.set(tid, session);
-  }
+  const session = getOrCreateSession(tid);
 
   if (session.isResetting || session.isConnecting) return session;
   if (session.connectionStatus === "connected" || session.connectionStatus === "qr") {
@@ -156,6 +187,7 @@ async function connectTenant(tenantId) {
   }
 
   session.isConnecting = true;
+  session.lastConnectAttemptAt = Date.now();
   session.connectionStatus = "connecting";
   destroyTenantSocket(tid);
 
@@ -164,18 +196,39 @@ async function connectTenant(tenantId) {
     fs.mkdirSync(authDir, { recursive: true });
   }
 
+  // Se houver gravação pendente (ex.: logo após pair-success antes do restart 515), aguarda concluir
+  try {
+    await session.saveQueue;
+  } catch (_) {}
+
+  // Se não há sessão pareada salva e não estamos no meio de um restart pós-pareamento,
+  // limpa arquivos parciais antigos para garantir chaves/advSecretKey novos no QR Code.
+  const pairedOnDisk = hasPairedCreds(tid);
+  if (!preserveAuth && !pairedOnDisk) {
+    clearTenantAuthFiles(tid);
+    session.isRegistered = false;
+  } else if (pairedOnDisk) {
+    session.isRegistered = true;
+  }
+
   try {
     const [{ state, saveCreds }, version] = await Promise.all([
       useMultiFileAuthState(authDir),
       getLatestWaVersion(),
     ]);
 
+    if (state.creds?.me?.id || state.creds?.registered) {
+      session.isRegistered = true;
+    }
+
     const sockConfig = {
       auth: {
         creds: state.creds,
         keys: makeCacheableSignalKeyStore(state.keys),
       },
-      printQRInTerminal: false,
+      browser: Browsers.macOS("Chrome"),
+      syncFullHistory: false,
+      markOnlineOnConnect: false,
       defaultQueryTimeoutMs: undefined,
     };
     if (version) {
@@ -186,56 +239,141 @@ async function connectTenant(tenantId) {
     session.sock = sock;
     session.isConnecting = false;
 
-    sock.ev.on("connection.update", async (update) => {
-      if (session.isResetting) return;
+    const enqueueSaveCreds = (credsUpdate) => {
+      if (credsUpdate?.me?.id || credsUpdate?.registered) {
+        session.isRegistered = true;
+      }
+      session.saveQueue = session.saveQueue
+        .then(() => saveCreds())
+        .catch((err) => {
+          console.error(`[${tid}] Erro ao salvar credenciais:`, err?.message || err);
+        });
+    };
 
-      const { connection, lastDisconnect, qr } = update;
+    sock.ev.on("creds.update", enqueueSaveCreds);
+
+    sock.ev.on("connection.update", async (update) => {
+      // Ignora eventos de sockets antigos ou durante reset manual
+      if (session.isResetting || session.sock !== sock) return;
+
+      const { connection, lastDisconnect, qr, isNewLogin } = update;
 
       if (qr) {
         session.connectionStatus = "qr";
+        session.reconnectDelay = 3000;
         try {
-          session.lastQr = await QRCode.toDataURL(qr);
+          const qrDataUrl = await QRCode.toDataURL(qr, { margin: 2, width: 320 });
+          if (session.isResetting || session.sock !== sock) return;
+          session.lastQr = qrDataUrl;
+          session.qrUpdatedAt = Date.now();
+          console.log(`[${tid}] QR Code gerado/atualizado com sucesso.`);
         } catch (err) {
           console.error(`[${tid}] Failed to generate QR data URL:`, err);
         }
       }
 
+      if (isNewLogin) {
+        session.isRegistered = true;
+        session.connectionStatus = "connecting";
+        session.lastQr = null;
+        console.log(`[${tid}] Pareamento confirmado (isNewLogin). Finalizando autenticação...`);
+      }
+
       if (connection === "close") {
         const statusCode = lastDisconnect?.error?.output?.statusCode;
-        const shouldReconnect = statusCode !== DisconnectReason.loggedOut;
-        console.log(`[${tid}] Connection closed (code=${statusCode}), reconnecting: ${shouldReconnect} | delay: ${session.reconnectDelay}ms`);
+        const reason = lastDisconnect?.error?.message || "unknown";
+        const isRestartRequired = statusCode === DisconnectReason.restartRequired; // 515
+        const isLoggedOut = statusCode === DisconnectReason.loggedOut; // 401
+        const isQrTimeout = statusCode === DisconnectReason.timedOut && !session.isRegistered; // 408
+        const recentlyPolled = Date.now() - (session.lastStatusPollAt || 0) < ACTIVE_POLL_WINDOW_MS;
 
-        if (session.isResetting) return;
+        console.log(
+          `[${tid}] Connection closed (code=${statusCode}, reason="${reason}", registered=${session.isRegistered}, activePoll=${recentlyPolled})`
+        );
 
-        session.connectionStatus = "disconnected";
-        session.lastQr = null;
+        if (session.isResetting || session.sock !== sock) return;
+
+        // Desacopla socket encerrado
+        session.sock = null;
+        try {
+          sock.ev.removeAllListeners();
+        } catch (_) {}
         clearReconnectTimer(session);
+        session.lastQr = null;
 
-        // Se o WhatsApp rejeitou por versão defasada (405), força atualizar a versão no próximo tentativa
+        // 1. Código 515 (restartRequired): WhatsApp exige reconexão IMEDIATA após pareamento via QR
+        if (isRestartRequired) {
+          session.connectionStatus = "connecting";
+          session.reconnectDelay = 3000;
+          console.log(`[${tid}] Reinício obrigatório pós-pareamento (515). Reconectando em 500ms...`);
+          session.reconnectTimer = setTimeout(() => {
+            session.reconnectTimer = null;
+            connectTenant(tid, { preserveAuth: true });
+          }, 500);
+          return;
+        }
+
+        // 2. Versão defasada (405): força refresh da versão do WA Web
         if (statusCode === 405) {
           getLatestWaVersion(true).catch(() => {});
         }
 
-        if (shouldReconnect) {
-          const delay = session.reconnectDelay;
-          session.reconnectDelay = Math.min(session.reconnectDelay * 2, 60000);
-          session.reconnectTimer = setTimeout(() => {
-            session.reconnectTimer = null;
-            connectTenant(tid);
-          }, delay);
-        } else {
+        // 3. Logout explícito (401): limpa credenciais e só gera novo QR se alguém estiver na tela
+        if (isLoggedOut) {
+          session.connectionStatus = "disconnected";
+          session.userInfo = null;
+          session.isRegistered = false;
           session.reconnectDelay = 3000;
-          console.log(`[${tid}] Logged out from WhatsApp. Clearing auth and generating new QR.`);
+          console.log(`[${tid}] Logged out from WhatsApp (401). Limpando credenciais.`);
           clearTenantAuthFiles(tid);
-          session.reconnectTimer = setTimeout(() => {
-            session.reconnectTimer = null;
-            connectTenant(tid);
-          }, 2000);
+          if (recentlyPolled) {
+            session.reconnectTimer = setTimeout(() => {
+              session.reconnectTimer = null;
+              connectTenant(tid);
+            }, 1500);
+          }
+          return;
         }
+
+        // 4. Timeout de QR (408) sem usuário conectado
+        if (isQrTimeout) {
+          session.connectionStatus = "disconnected";
+          session.reconnectDelay = 3000;
+          clearTenantAuthFiles(tid);
+          if (recentlyPolled) {
+            console.log(`[${tid}] QR expirou com usuário na tela. Gerando novo QR em 1.5s...`);
+            session.reconnectTimer = setTimeout(() => {
+              session.reconnectTimer = null;
+              connectTenant(tid);
+            }, 1500);
+          } else {
+            console.log(`[${tid}] QR expirou sem usuário ativo. Pausando sessão até próximo acesso.`);
+          }
+          return;
+        }
+
+        // 5. Outros erros de rede/servidor (503, 428, 500, etc.)
+        session.connectionStatus = "disconnected";
+
+        // Se não estiver pareado e ninguém estiver vendo o QR, fica em repouso em vez de entrar em loop
+        if (!session.isRegistered && !recentlyPolled) {
+          session.reconnectDelay = 3000;
+          console.log(`[${tid}] Sessão não pareada e inativa. Aguardando próximo acesso ao /status.`);
+          return;
+        }
+
+        const delay = session.reconnectDelay;
+        const maxDelay = session.isRegistered ? 30000 : 10000;
+        session.reconnectDelay = Math.min(session.reconnectDelay * 2, maxDelay);
+        session.reconnectTimer = setTimeout(() => {
+          session.reconnectTimer = null;
+          connectTenant(tid, { preserveAuth: session.isRegistered });
+        }, delay);
       } else if (connection === "open") {
         clearReconnectTimer(session);
         session.reconnectDelay = 3000;
         session.connectionStatus = "connected";
+        session.isRegistered = true;
         session.lastQr = null;
         session.userInfo = sock.user || null;
         console.log(`[${tid}] WhatsApp conectado com sucesso! Número: ${sock.user?.id || "desconhecido"}`);
@@ -247,8 +385,6 @@ async function connectTenant(tenantId) {
         }
       }
     });
-
-    sock.ev.on("creds.update", saveCreds);
   } catch (err) {
     console.error(`[${tid}] Erro ao conectar ao WhatsApp:`, err.message);
     session.isConnecting = false;
@@ -273,11 +409,11 @@ async function resolveWhatsAppJid(sock, phone) {
   const candidates = [];
 
   if (rest.length === 9 && rest.startsWith("9")) {
-    candidates.push(clean);                       // com 9 dígitos
+    candidates.push(clean); // com 9 dígitos
     candidates.push(`55${ddd}${rest.slice(1)}`); // sem 9 dígitos
   } else if (rest.length === 8) {
-    candidates.push(`55${ddd}9${rest}`);         // com 9 dígitos
-    candidates.push(clean);                       // sem 9 dígitos
+    candidates.push(`55${ddd}9${rest}`); // com 9 dígitos
+    candidates.push(clean); // sem 9 dígitos
   } else {
     candidates.push(clean);
   }
@@ -286,7 +422,7 @@ async function resolveWhatsAppJid(sock, phone) {
     try {
       const results = await sock.onWhatsApp(...candidates);
       if (Array.isArray(results) && results.length > 0) {
-        const found = results.find(r => r.exists && r.jid);
+        const found = results.find((r) => r.exists && r.jid);
         if (found) {
           return found.jid;
         }
@@ -299,7 +435,7 @@ async function resolveWhatsAppJid(sock, phone) {
   return candidates[0] + "@s.whatsapp.net";
 }
 
-// Auto-restore das sessões existentes em disco
+// Auto-restore apenas de sessões efetivamente pareadas em disco
 function autoRestoreSavedSessions() {
   migrateLegacyAuthIfNeeded();
   if (fs.existsSync(BASE_AUTH_DIR)) {
@@ -308,12 +444,13 @@ function autoRestoreSavedSessions() {
       const full = path.join(BASE_AUTH_DIR, entry);
       try {
         if (fs.statSync(full).isDirectory()) {
-          const credsFile = path.join(full, "creds.json");
-          if (fs.existsSync(credsFile)) {
-            console.log(`[Baileys Multi-Tenant] Auto-restaurando sessão salva para tenant: '${entry}'...`);
-            connectTenant(entry).catch(err => {
+          if (hasPairedCreds(entry)) {
+            console.log(`[Baileys Multi-Tenant] Auto-restaurando sessão pareada para tenant: '${entry}'...`);
+            connectTenant(entry, { preserveAuth: true }).catch((err) => {
               console.error(`[${entry}] Falha no auto-restore:`, err.message);
             });
+          } else {
+            console.log(`[Baileys Multi-Tenant] Ignorando pasta sem pareamento concluído: '${entry}'`);
           }
         }
       } catch (_) {}
@@ -350,21 +487,26 @@ const server = http.createServer(async (req, res) => {
   // Health check
   if (pathname === "/health" && req.method === "GET") {
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({
-      status: "ok",
-      activeSessions: sessions.size,
-      tenants: Array.from(sessions.keys()),
-      timestamp: Date.now(),
-    }));
+    res.end(
+      JSON.stringify({
+        status: "ok",
+        activeSessions: sessions.size,
+        tenants: Array.from(sessions.keys()),
+        waVersion: cachedWaVersion ? cachedWaVersion.join(".") : null,
+        timestamp: Date.now(),
+      })
+    );
     return;
   }
 
   // Listar todas as sessões ativas (para o Super Admin no Sys-Init)
   if ((pathname === "/sessions" || pathname === "/tenants") && req.method === "GET") {
-    const list = Array.from(sessions.values()).map(s => ({
+    const list = Array.from(sessions.values()).map((s) => ({
       tenantId: s.tenantId,
       status: s.connectionStatus,
       hasQr: !!s.lastQr,
+      qrUpdatedAt: s.qrUpdatedAt,
+      registered: !!s.isRegistered,
       user: s.userInfo,
     }));
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -375,33 +517,47 @@ const server = http.createServer(async (req, res) => {
   // Status de um tenant específico: GET /status?tenantId=xxx
   if (pathname === "/status" && req.method === "GET") {
     const tid = extractTenantId(req, url);
-    let session = sessions.get(tid);
+    let session = getOrCreateSession(tid);
+    session.lastStatusPollAt = Date.now();
 
-    // Se a sessão ainda não existir ou estiver desconectada sem reconexão em andamento, inicia agora para gerar o QR
+    // Se estiver desconectado e não conectando/resetando, inicia a conexão para gerar o QR imediatamente
+    const canWakeLongBackoff =
+      session.reconnectTimer &&
+      !session.isRegistered &&
+      Date.now() - (session.lastConnectAttemptAt || 0) > 4000;
+
     if (
-      !session ||
-      (session.connectionStatus === "disconnected" &&
-        !session.isConnecting &&
-        !session.reconnectTimer &&
-        !session.isResetting)
+      session.connectionStatus === "disconnected" &&
+      !session.isConnecting &&
+      !session.isResetting &&
+      (!session.reconnectTimer || canWakeLongBackoff)
     ) {
+      if (canWakeLongBackoff) {
+        clearReconnectTimer(session);
+        session.reconnectDelay = 3000;
+      }
       session = await connectTenant(tid);
     }
 
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({
-      tenantId: tid,
-      status: session.connectionStatus,
-      qr: session.lastQr,
-      user: session.userInfo,
-    }));
+    res.end(
+      JSON.stringify({
+        tenantId: tid,
+        status: session.connectionStatus,
+        qr: session.lastQr,
+        qrUpdatedAt: session.qrUpdatedAt,
+        user: session.userInfo,
+      })
+    );
     return;
   }
 
   // Desconectar/Logout de um tenant específico: POST /logout
   if (pathname === "/logout" && req.method === "POST") {
     let body = "";
-    req.on("data", chunk => { body += chunk; });
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
     req.on("end", async () => {
       try {
         let tid = extractTenantId(req, url);
@@ -414,30 +570,21 @@ const server = http.createServer(async (req, res) => {
           } catch (_) {}
         }
 
-        let session = sessions.get(tid);
-        if (!session) {
-          session = {
-            tenantId: tid,
-            sock: null,
-            connectionStatus: "disconnected",
-            lastQr: null,
-            isResetting: false,
-            isConnecting: false,
-            reconnectTimer: null,
-            reconnectDelay: 3000,
-            userInfo: null,
-          };
-          sessions.set(tid, session);
-        }
-
+        const session = getOrCreateSession(tid);
+        session.lastStatusPollAt = Date.now();
         session.isResetting = true;
         session.isConnecting = false;
+        session.isRegistered = false;
         session.connectionStatus = "disconnected";
         session.lastQr = null;
+        session.qrUpdatedAt = null;
         session.userInfo = null;
 
         destroyTenantSocket(tid);
-        await new Promise(resolve => setTimeout(resolve, 500));
+        try {
+          await session.saveQueue;
+        } catch (_) {}
+        await new Promise((resolve) => setTimeout(resolve, 400));
         clearTenantAuthFiles(tid);
 
         session.reconnectDelay = 3000;
@@ -446,7 +593,7 @@ const server = http.createServer(async (req, res) => {
         session.reconnectTimer = setTimeout(() => {
           session.reconnectTimer = null;
           connectTenant(tid);
-        }, 500);
+        }, 400);
 
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ success: true, tenantId: tid }));
@@ -461,7 +608,9 @@ const server = http.createServer(async (req, res) => {
   // Enviar mensagens: POST /send
   if (pathname === "/send" && req.method === "POST") {
     let body = "";
-    req.on("data", chunk => { body += chunk; });
+    req.on("data", (chunk) => {
+      body += chunk;
+    });
     req.on("end", async () => {
       try {
         const data = JSON.parse(body || "{}");
@@ -477,11 +626,13 @@ const server = http.createServer(async (req, res) => {
         const session = sessions.get(tid);
         if (!session || session.connectionStatus !== "connected" || !session.sock) {
           res.writeHead(400, { "Content-Type": "application/json" });
-          res.end(JSON.stringify({
-            error: `WhatsApp não está conectado para este tenant (${tid}). Escaneie o QR Code nas configurações.`,
-            tenantId: tid,
-            status: session?.connectionStatus || "disconnected"
-          }));
+          res.end(
+            JSON.stringify({
+              error: `WhatsApp não está conectado para este tenant (${tid}). Escaneie o QR Code nas configurações.`,
+              tenantId: tid,
+              status: session?.connectionStatus || "disconnected",
+            })
+          );
           return;
         }
 
@@ -506,7 +657,7 @@ const server = http.createServer(async (req, res) => {
 
           logs.push({ phone: item.phone, jid, status: "sent" });
           // Delay de 2s para evitar restrições de anti-spam do WhatsApp
-          await new Promise(resolve => setTimeout(resolve, 2000));
+          await new Promise((resolve) => setTimeout(resolve, 2000));
         }
 
         res.writeHead(200, { "Content-Type": "application/json" });

@@ -73,7 +73,7 @@ export default function PerfilPage() {
 
   // Poll status from the WhatsApp companion service
   const fetchStatus = useCallback(() => {
-    fetch("/api/whatsapp/status")
+    fetch("/api/whatsapp/status", { cache: "no-store" })
       .then((res) => res.json())
       .then((data) => {
         setStatus(data.status || "disconnected");
@@ -101,7 +101,7 @@ export default function PerfilPage() {
   useEffect(() => {
     let interval: NodeJS.Timeout;
     if (status !== "connected") {
-      interval = setInterval(fetchStatus, 3000);
+      interval = setInterval(fetchStatus, 2000);
     }
     return () => {
       if (interval) clearInterval(interval);
